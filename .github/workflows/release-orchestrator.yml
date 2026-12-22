@@ -343,37 +343,11 @@ jobs:
           set -euo pipefail
           FILE="notes/${CHANGELOG_NAME}/releases.json"
           [[ -f "$FILE" ]] || echo '{}' > "$FILE"
-          # A re-run keeps any mirror link already recorded.
           jq --arg v "$VERSION" --arg game "$GAME_VERSION" --arg nexus "$NEXUS_URL" '
             .[$v] = ((.[$v] // {})
               + ({game: $game, nexus: $nexus} | with_entries(select(.value != ""))))
           ' "$FILE" > "$FILE.tmp"
           mv "$FILE.tmp" "$FILE"
-
-      # ModsFire downloads from a public URL, and this repository is private.
-      # The mods repo mirrors the zip from this temporary release, then
-      # deletes it. It must exist before the push below starts that workflow.
-      - name: Hand the zip to the mods repo for mirroring
-        continue-on-error: true
-        shell: bash
-        env:
-          SOURCE_TOKEN:   ${{ github.token }}
-          NOTES_TOKEN:    ${{ secrets.RELEASE_NOTES_TOKEN }}
-          CHANGELOG_NAME: ${{ needs.release.outputs.changelog_name }}
-          VERSION:        ${{ needs.release.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p mirror
-          GH_TOKEN="$SOURCE_TOKEN" gh release download "$TAG" \
-            --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir mirror --clobber
-          export GH_TOKEN="$NOTES_TOKEN"
-          MIRROR_TAG="mirror-${CHANGELOG_NAME}-${VERSION}"
-          if ! gh release view "$MIRROR_TAG" --repo 7BytesToDie/mods > /dev/null 2>&1; then
-            gh release create "$MIRROR_TAG" --repo 7BytesToDie/mods \
-              --prerelease --title "${CHANGELOG_NAME} ${VERSION}" \
-              --notes "Temporary. Deleted once the mirror is up."
-          fi
-          gh release upload "$MIRROR_TAG" mirror/*.zip --repo 7BytesToDie/mods --clobber
 
       - name: Commit and push changelog
         shell: bash
@@ -388,8 +362,6 @@ jobs:
           git add .
           git diff --cached --quiet && exit 0
           git commit -m "Add ${CHANGELOG_NAME} ${VERSION}"
-          # The mods repo commits mirror links itself, so it may have moved on.
-          git pull --rebase
           git push
 
       - name: Write job summary
