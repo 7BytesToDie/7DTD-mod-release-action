@@ -180,6 +180,7 @@ jobs:
     outputs:
       result:     ${{ steps.nexus_upload.outcome }}
       version_id: ${{ steps.nexus_upload.outputs.version_id }}
+      game_version: ${{ steps.gameversion.outputs.game_version }}
     steps:
       - name: Download release asset from GitHub
         shell: bash
@@ -270,7 +271,7 @@ jobs:
           file_id: ${{ secrets.NEXUSMODS_FILE_GROUP_ID }}
           filename: ${{ steps.zip.outputs.zip }}
           display_name: ${{ needs.release.outputs.mod_name }}-${{ needs.release.outputs.version }}
-          description: "${{ steps.gameversion.outputs.prefix }}: ${{ steps.gameversion.outputs.game_version }} [url=https://raw.githubusercontent.com/7BytesToDie/mods/main/${{ needs.release.outputs.changelog_name }}/changelog.md]changelog[/url]"
+          description: "${{ steps.gameversion.outputs.prefix }}: ${{ steps.gameversion.outputs.game_version }} [url=https://7bytestodie.github.io/mods/#${{ needs.release.outputs.changelog_name }}-${{ needs.release.outputs.version }}]changelog[/url]"
           version: ${{ needs.release.outputs.version }}
           changelog: ${{ needs.release.outputs.body }}
           mod_id: ${{ steps.nexus_id.outputs.mod_id }}
@@ -330,6 +331,50 @@ jobs:
           fi
           rm -f "$NEW_ENTRY_FILE"
 
+      # Facts the website shows next to the notes.
+      - name: Record release details
+        shell: bash
+        env:
+          CHANGELOG_NAME: ${{ needs.release.outputs.changelog_name }}
+          VERSION:        ${{ needs.release.outputs.version }}
+          GAME_VERSION:   ${{ needs.nexus_upload.outputs.game_version }}
+          NEXUS_URL:      ${{ secrets.NEXUSMODS_MOD_URL }}
+        run: |
+          set -euo pipefail
+          FILE="notes/${CHANGELOG_NAME}/releases.json"
+          [[ -f "$FILE" ]] || echo '{}' > "$FILE"
+          # A re-run keeps any mirror link already recorded.
+          jq --arg v "$VERSION" --arg game "$GAME_VERSION" --arg nexus "$NEXUS_URL" '
+            .[$v] = ((.[$v] // {})
+              + ({game: $game, nexus: $nexus} | with_entries(select(.value != ""))))
+          ' "$FILE" > "$FILE.tmp"
+          mv "$FILE.tmp" "$FILE"
+
+      # ModsFire downloads from a public URL, and this repository is private.
+      # The mods repo mirrors the zip from this temporary release, then
+      # deletes it. It must exist before the push below starts that workflow.
+      - name: Hand the zip to the mods repo for mirroring
+        continue-on-error: true
+        shell: bash
+        env:
+          SOURCE_TOKEN:   ${{ github.token }}
+          NOTES_TOKEN:    ${{ secrets.RELEASE_NOTES_TOKEN }}
+          CHANGELOG_NAME: ${{ needs.release.outputs.changelog_name }}
+          VERSION:        ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p mirror
+          GH_TOKEN="$SOURCE_TOKEN" gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir mirror --clobber
+          export GH_TOKEN="$NOTES_TOKEN"
+          MIRROR_TAG="mirror-${CHANGELOG_NAME}-${VERSION}"
+          if ! gh release view "$MIRROR_TAG" --repo 7BytesToDie/mods > /dev/null 2>&1; then
+            gh release create "$MIRROR_TAG" --repo 7BytesToDie/mods \
+              --prerelease --title "${CHANGELOG_NAME} ${VERSION}" \
+              --notes "Temporary. Deleted once the mirror is up."
+          fi
+          gh release upload "$MIRROR_TAG" mirror/*.zip --repo 7BytesToDie/mods --clobber
+
       - name: Commit and push changelog
         shell: bash
         env:
@@ -343,6 +388,8 @@ jobs:
           git add .
           git diff --cached --quiet && exit 0
           git commit -m "Add ${CHANGELOG_NAME} ${VERSION}"
+          # The mods repo commits mirror links itself, so it may have moved on.
+          git pull --rebase
           git push
 
       - name: Write job summary
