@@ -23,7 +23,9 @@ inputs:
   run_tests:
     required: false
     default: 'true'
-    description: Run every test project (IsTestProject=true) before the build. 'false' skips them.
+    description: |
+      Run every test project (IsTestProject=true) before the build, except
+      those that need files from outside the repository. 'false' skips all.
 
 outputs:
   dlls:
@@ -80,15 +82,52 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        mapfile -t tests < <(
-          find . -name '*.csproj' -type f \
-            -not -path '*/bin/*' -not -path '*/obj/*' \
-            -not -path '*/packages/*' \
-            -exec grep -Eqi '<IsTestProject>[[:space:]]*true[[:space:]]*</IsTestProject>' {} \; \
-            -print
-        )
+        # A test project that includes files from outside the repo, such as
+        # the shared kit in ../_llms, cannot build on a runner that only has
+        # the repo. Skip it with a warning; the others still run.
+        python3 - <<'PY'
+        import os
+        import re
+        from pathlib import Path
+
+        root = Path.cwd().resolve()
+        skip_dirs = {"bin", "obj", "packages", ".git"}
+        test_re = re.compile(r"<IsTestProject>\s*true\s*</IsTestProject>", re.IGNORECASE)
+        include_re = re.compile(r'<(?:ProjectReference|Compile)\s+Include="([^"$]+)"', re.IGNORECASE)
+
+        def missing_outside(project, include):
+            path = Path(include.strip().replace("\\", "/"))
+            # A wildcard is checked by its folder.
+            while "*" in path.as_posix():
+                path = path.parent
+            path = (project.parent / path).resolve()
+            return root not in path.parents and path != root and not path.exists()
+
+        runnable = []
+        for path in sorted(root.rglob("*.csproj")):
+            relative = path.relative_to(root)
+            if skip_dirs.intersection(relative.parts[:-1]):
+                continue
+            text = path.read_text(encoding="utf-8-sig")
+            if not test_re.search(text):
+                continue
+            missing = [
+                include
+                for includes in include_re.findall(text)
+                for include in includes.split(";")
+                if include.strip() and missing_outside(path, include)
+            ]
+            if missing:
+                print(f"::warning::Skipping tests in {relative.as_posix()}: not on this runner: {', '.join(missing)}")
+            else:
+                runnable.append(relative.as_posix())
+
+        with open(Path(os.environ["RUNNER_TEMP"], "test-projects.txt"), "w", encoding="utf-8", newline="\n") as out:
+            out.writelines(f"{name}\n" for name in runnable)
+        PY
+        mapfile -t tests < "$RUNNER_TEMP/test-projects.txt"
         if [[ ${#tests[@]} -eq 0 ]]; then
-          echo "No test project found; skipping tests."
+          echo "No test project to run; skipping tests."
           exit 0
         fi
         for project in "${tests[@]}"; do
