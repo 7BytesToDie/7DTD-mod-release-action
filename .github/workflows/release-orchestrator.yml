@@ -349,6 +349,28 @@ jobs:
           ' "$FILE" > "$FILE.tmp"
           mv "$FILE.tmp" "$FILE"
 
+      # The website shows the README that players get with the mod.
+      - name: Copy the README
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN:       ${{ github.token }}
+          DISPLAY_NAME:   ${{ needs.release.outputs.display_name }}
+          CHANGELOG_NAME: ${{ needs.release.outputs.changelog_name }}
+          VERSION:        ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          MOD_DIR="notes/${CHANGELOG_NAME}"
+          # A re-run of an older release must not bring back its README.
+          IFS= read -r NEWEST < "$MOD_DIR/changelog.md"
+          [[ "$NEWEST" == "# ${DISPLAY_NAME} ${VERSION}" ]] || exit 0
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir asset
+          ZIP=$(ls asset/*.zip | head -n 1)
+          README=$(unzip -Z1 "$ZIP" | awk -F/ 'NF == 2 && $2 == "README.md" && !found++')
+          if [[ -n "$README" ]]; then
+            unzip -p "$ZIP" "$README" > "$MOD_DIR/README.md"
+          fi
+
       - name: Commit and push changelog
         shell: bash
         env:
