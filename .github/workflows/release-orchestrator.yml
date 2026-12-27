@@ -271,7 +271,7 @@ jobs:
           file_id: ${{ secrets.NEXUSMODS_FILE_GROUP_ID }}
           filename: ${{ steps.zip.outputs.zip }}
           display_name: ${{ needs.release.outputs.mod_name }}-${{ needs.release.outputs.version }}
-          description: "${{ steps.gameversion.outputs.prefix }}: ${{ steps.gameversion.outputs.game_version }} [url=https://7bytestodie.github.io/mods/#${{ needs.release.outputs.changelog_name }}-${{ needs.release.outputs.version }}]changelog[/url]"
+          description: "${{ steps.gameversion.outputs.prefix }}: ${{ steps.gameversion.outputs.game_version }} [url=https://7bytestodie.github.io/mods/#${{ needs.release.outputs.changelog_name }}-changelog]changelog[/url]"
           version: ${{ needs.release.outputs.version }}
           changelog: ${{ needs.release.outputs.body }}
           mod_id: ${{ steps.nexus_id.outputs.mod_id }}
