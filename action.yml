@@ -32,11 +32,28 @@ inputs:
       Token with read access to the refs repo's release assets.
       Must be a fine-grained PAT or classic PAT scoped to that repo.
 
+  assets_file:
+    required: false
+    default: release-assets.json
+    description: |
+      Repository-relative path of a file naming built assets that are kept
+      out of git, one zip per system, in a release of the mod's own repo.
+      With it, one complete archive per system is built; its entries go
+      into mod_folder. Without the file, one archive is built from
+      source_dir as it is.
+
 outputs:
   version:
     value: ${{ steps.metadata.outputs.version }}
   archive:
-    value: ${{ steps.metadata.outputs.archive }}
+    description: File name of the archive, or of the first system's when there is one per system.
+    value: ${{ steps.archive.outputs.main }}
+  system:
+    description: The system that archive is for, or empty when it is for all.
+    value: ${{ steps.archive.outputs.system }}
+  other_systems:
+    description: JSON list of the other systems' archives, each with system, archive and nexus_file_id.
+    value: ${{ steps.archive.outputs.others }}
   body:
     value: ${{ steps.metadata.outputs.body }}
   display_name:
@@ -72,7 +89,6 @@ runs:
 
         VERSION="${TAG#v}"
         MODINFO="$SOURCE_DIR/$MOD_FOLDER/ModInfo.xml"
-        ARCHIVE="${MOD_NAME}-${TAG}.zip"
 
         git tag --list "$TAG" --format='%(contents)' | awk '
           BEGIN { skip=0 }
@@ -122,13 +138,55 @@ runs:
         {
           echo "tag=$TAG"
           echo "version=$VERSION"
-          echo "archive=$ARCHIVE"
           echo "display_name=${DISPLAY_NAME:-$MOD_NAME}"
           echo "website=$WEBSITE"
           echo "body<<$DELIM"
           cat release-body.md
           echo "$DELIM"
         } >> "$GITHUB_OUTPUT"
+
+    # Before the build, so missing assets fail the release early.
+    - name: Fetch built assets
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ASSETS_FILE: ${{ inputs.assets_file }}
+      run: |
+        set -euo pipefail
+        if [[ ! -f "$ASSETS_FILE" ]]; then
+          echo "No $ASSETS_FILE; the archive holds what is in the repository."
+          exit 0
+        fi
+        python3 - <<'PY'
+        import hashlib
+        import json
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        name = os.environ["ASSETS_FILE"]
+        assets = json.loads(Path(name).read_text(encoding="utf-8"))
+        folder = Path(os.environ["RUNNER_TEMP"], "assets")
+        folder.mkdir(exist_ok=True)
+        for system, entry in assets["systems"].items():
+            if not entry["file"] or not entry["sha256"]:
+                print(f"::error::{name} names no assets for {system}. Run the mod's pack_assets.py, commit {name} and tag again.")
+                sys.exit(1)
+            subprocess.run(
+                ["gh", "release", "download", assets["release"],
+                 "--repo", os.environ["GITHUB_REPOSITORY"],
+                 "--pattern", entry["file"], "--dir", str(folder), "--clobber"],
+                check=True)
+            digest = hashlib.sha256()
+            with open(folder / entry["file"], "rb") as f:
+                while chunk := f.read(1 << 20):
+                    digest.update(chunk)
+            if digest.hexdigest() != entry["sha256"]:
+                print(f"::error::{entry['file']} is not the file {name} names: SHA256 {digest.hexdigest()}.")
+                sys.exit(1)
+            print(f"Fetched {entry['file']} for {system}.")
+        PY
 
     # Nested actions cannot be referenced relative to this action, so
     # they name the repo explicitly. Keep their ref in step with the ref
@@ -150,10 +208,14 @@ runs:
         refs_token: ${{ inputs.refs_token }}
 
     - name: Build archive
+      id: archive
       shell: bash
       env:
         SOURCE_DIR: ${{ inputs.source_dir }}
-        ARCHIVE: ${{ steps.metadata.outputs.archive }}
+        MOD_NAME: ${{ inputs.mod_name }}
+        MOD_FOLDER: ${{ inputs.mod_folder }}
+        TAG: ${{ inputs.tag_name }}
+        ASSETS_FILE: ${{ inputs.assets_file }}
       run: |
         set -euo pipefail
         # Entry timestamps come from the tagged commit, so rebuilding the
@@ -161,37 +223,74 @@ runs:
         SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
         export SOURCE_DATE_EPOCH
         python3 - <<'PY'
+        import json
         import os
+        import sys
         import time
         import zipfile
         from pathlib import Path
 
         source = Path(os.environ["SOURCE_DIR"])
+        folder = os.environ["MOD_FOLDER"]
+        base = f"{os.environ['MOD_NAME']}-{os.environ['TAG']}"
         stamp = time.gmtime(int(os.environ["SOURCE_DATE_EPOCH"]))[:6]
         # Archive ALL contents (all subfolders and any files at the root).
         entries = sorted(source.rglob("*"), key=lambda p: p.relative_to(source).as_posix())
-        with zipfile.ZipFile(os.environ["ARCHIVE"], "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in entries:
-                name = path.relative_to(source).as_posix()
-                if path.is_dir():
-                    info = zipfile.ZipInfo(name + "/", stamp)
-                    info.external_attr = (0o40755 << 16) | 0x10
-                    data = b""
-                else:
-                    info = zipfile.ZipInfo(name, stamp)
-                    info.external_attr = 0o100644 << 16
-                    info.compress_type = zipfile.ZIP_DEFLATED
-                    data = path.read_bytes()
-                # Same attributes whichever OS builds the archive.
-                info.create_system = 3
-                archive.writestr(info, data)
-        print(f"Wrote {os.environ['ARCHIVE']} with {len(entries)} entries.")
+
+        def add_file(archive, name, data):
+            info = zipfile.ZipInfo(name, stamp)
+            info.external_attr = 0o100644 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            # Same attributes whichever OS builds the archive.
+            info.create_system = 3
+            archive.writestr(info, data)
+
+        def build(target, assets):
+            with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+                for path in entries:
+                    name = path.relative_to(source).as_posix()
+                    if path.is_dir():
+                        info = zipfile.ZipInfo(name + "/", stamp)
+                        info.external_attr = (0o40755 << 16) | 0x10
+                        info.create_system = 3
+                        archive.writestr(info, b"")
+                    else:
+                        add_file(archive, name, path.read_bytes())
+                if assets:
+                    with zipfile.ZipFile(assets) as built:
+                        for info in built.infolist():
+                            name = f"{folder}/{info.filename}"
+                            if name in archive.NameToInfo:
+                                print(f"::error::{name} is both in the repository and in {assets.name}. Take it out of git.")
+                                sys.exit(1)
+                            add_file(archive, name, built.read(info))
+                count = len(archive.namelist())
+            print(f"Wrote {target} with {count} entries.")
+
+        built = []
+        assets_file = Path(os.environ["ASSETS_FILE"])
+        if assets_file.is_file():
+            for system, entry in json.loads(assets_file.read_text(encoding="utf-8"))["systems"].items():
+                target = f"{base}-{system}.zip"
+                build(target, Path(os.environ["RUNNER_TEMP"], "assets", entry["file"]))
+                built.append({"system": system, "archive": target, "nexus_file_id": entry.get("nexus_file_id", "")})
+        else:
+            build(f"{base}.zip", None)
+            built.append({"system": "", "archive": f"{base}.zip"})
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as out:
+            out.write(f"main={built[0]['archive']}\n")
+            out.write(f"system={built[0]['system']}\n")
+            out.write(f"others={json.dumps(built[1:])}\n")
+            out.write("all<<ARCHIVES_EOF\n")
+            out.writelines(f"{item['archive']}\n" for item in built)
+            out.write("ARCHIVES_EOF\n")
         PY
 
     - name: Validate archive
       shell: bash
       env:
-        ARCHIVE: ${{ steps.metadata.outputs.archive }}
+        ARCHIVES: ${{ steps.archive.outputs.all }}
         MOD_FOLDER: ${{ inputs.mod_folder }}
         DLLS: ${{ steps.build.outputs.dlls }}
         PDBS: ${{ steps.build.outputs.pdbs }}
@@ -206,14 +305,18 @@ runs:
         # The primary mod folder's ModInfo.xml, and every DLL and PDB the build staged.
         staged = os.environ["DLLS"].split() + os.environ["PDBS"].split()
         required = [f"{folder}/ModInfo.xml"] + [f"{folder}/{name}" for name in staged]
-        with zipfile.ZipFile(os.environ["ARCHIVE"]) as archive:
-            names = set(archive.namelist())
-        missing = [entry for entry in required if entry not in names]
-        for entry in missing:
-            print(f"::error::Archive does not contain '{entry}'.")
-        if missing:
+        failed = False
+        for path in os.environ["ARCHIVES"].splitlines():
+            with zipfile.ZipFile(path) as archive:
+                names = set(archive.namelist())
+            missing = [entry for entry in required if entry not in names]
+            for entry in missing:
+                print(f"::error::{path} does not contain '{entry}'.")
+            failed = failed or bool(missing)
+            if not missing:
+                print(f"{path} contains all {len(required)} required entries.")
+        if failed:
             sys.exit(1)
-        print(f"Archive contains all {len(required)} required entries.")
         PY
 
     - name: Publish GitHub Release
@@ -222,5 +325,5 @@ runs:
         tag_name: ${{ steps.metadata.outputs.tag }}
         name: "${{ steps.metadata.outputs.display_name }} ${{ steps.metadata.outputs.tag }}"
         body_path: release-body.md
-        files: ${{ steps.metadata.outputs.archive }}
+        files: ${{ steps.archive.outputs.all }}
         allow_updates: true

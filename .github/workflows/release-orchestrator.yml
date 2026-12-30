@@ -84,6 +84,9 @@ jobs:
       display_name:   ${{ steps.mod.outputs.display_name }}
       website:        ${{ steps.mod.outputs.website }}
       refs_tag:       ${{ steps.mod.outputs.refs_tag }}
+      archive:        ${{ steps.mod.outputs.archive }}
+      system:         ${{ steps.mod.outputs.system }}
+      other_systems:  ${{ steps.mod.outputs.other_systems }}
       mod_name:       ${{ steps.vars.outputs.mod_name }}
       changelog_name: ${{ steps.vars.outputs.changelog_name }}
     steps:
@@ -181,21 +184,18 @@ jobs:
       result:     ${{ steps.nexus_upload.outcome }}
       version_id: ${{ steps.nexus_upload.outputs.version_id }}
       game_version: ${{ steps.gameversion.outputs.game_version }}
+      description: ${{ steps.gameversion.outputs.description }}
     steps:
       - name: Download release asset from GitHub
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ needs.release.outputs.archive }}
         run: |
           set -euo pipefail
           gh release download "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern "*.zip"
-
-      - name: Find the downloaded zip file
-        id: zip
-        shell: bash
-        run: echo "zip=$(ls *.zip | head -n 1)" >> "$GITHUB_OUTPUT"
+            --pattern "$ARCHIVE"
 
       - name: Fetch mod_id from Nexus API (retry up to 5 times)
         id: nexus_id
@@ -241,6 +241,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_NOTES_TOKEN }}
           REFS_TAG: ${{ needs.release.outputs.refs_tag }}
+          CHANGELOG_NAME: ${{ needs.release.outputs.changelog_name }}
         run: |
           set -euo pipefail
 
@@ -260,7 +261,7 @@ jobs:
           fi
 
           echo "game_version=$GAME_VERSION" >> "$GITHUB_OUTPUT"
-          echo "prefix=$PREFIX"             >> "$GITHUB_OUTPUT"
+          echo "description=$PREFIX: $GAME_VERSION [url=https://7bytestodie.github.io/mods/#$CHANGELOG_NAME-changelog]changelog[/url]" >> "$GITHUB_OUTPUT"
           echo "$PREFIX: $GAME_VERSION"
 
       - name: Upload mod to NexusMods
@@ -269,9 +270,9 @@ jobs:
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ secrets.NEXUSMODS_FILE_GROUP_ID }}
-          filename: ${{ steps.zip.outputs.zip }}
-          display_name: ${{ needs.release.outputs.mod_name }}-${{ needs.release.outputs.version }}
-          description: "${{ steps.gameversion.outputs.prefix }}: ${{ steps.gameversion.outputs.game_version }} [url=https://7bytestodie.github.io/mods/#${{ needs.release.outputs.changelog_name }}-changelog]changelog[/url]"
+          filename: ${{ needs.release.outputs.archive }}
+          display_name: ${{ needs.release.outputs.mod_name }}-${{ needs.release.outputs.version }}${{ needs.release.outputs.system && format('-{0}', needs.release.outputs.system) }}
+          description: "${{ needs.release.outputs.system && format('For {0}. ', needs.release.outputs.system) }}${{ steps.gameversion.outputs.description }}"
           version: ${{ needs.release.outputs.version }}
           changelog: ${{ needs.release.outputs.body }}
           mod_id: ${{ steps.nexus_id.outputs.mod_id }}
@@ -279,6 +280,55 @@ jobs:
           allow_mod_manager_download: true
           archive_existing_version: false
           update_mod_version: true
+
+  # The other systems' archives of a mod that ships one per system. Each is a
+  # file of its own on the mod's Nexus page, which has to exist already: Nexus
+  # only takes new versions of a file from here.
+  nexus_upload_systems:
+    name: nexus_upload (${{ matrix.system }})
+    needs: [release, nexus_upload]
+    if: needs.release.outputs.other_systems != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.release.outputs.other_systems) }}
+    steps:
+      - name: Skip a system without a Nexus file
+        if: matrix.nexus_file_id == ''
+        shell: bash
+        env:
+          SYSTEM: ${{ matrix.system }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          echo "::warning::$SYSTEM has no nexus_file_id in release-assets.json. Upload $ARCHIVE from the GitHub release to Nexus by hand, then put the new file's ID there."
+
+      - name: Download release asset from GitHub
+        if: matrix.nexus_file_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ARCHIVE"
+
+      - name: Upload mod to NexusMods
+        if: matrix.nexus_file_id != ''
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ matrix.nexus_file_id }}
+          filename: ${{ matrix.archive }}
+          display_name: ${{ needs.release.outputs.mod_name }}-${{ needs.release.outputs.version }}-${{ matrix.system }}
+          description: "For ${{ matrix.system }}. ${{ needs.nexus_upload.outputs.description }}"
+          version: ${{ needs.release.outputs.version }}
+          allow_mod_manager_download: true
+          archive_existing_version: false
 
   changelog:
     needs: [release, nexus_upload]
@@ -358,14 +408,15 @@ jobs:
           DISPLAY_NAME:   ${{ needs.release.outputs.display_name }}
           CHANGELOG_NAME: ${{ needs.release.outputs.changelog_name }}
           VERSION:        ${{ needs.release.outputs.version }}
+          ARCHIVE:        ${{ needs.release.outputs.archive }}
         run: |
           set -euo pipefail
           MOD_DIR="notes/${CHANGELOG_NAME}"
           # A re-run of an older release must not bring back its README.
           IFS= read -r NEWEST < "$MOD_DIR/changelog.md"
           [[ "$NEWEST" == "# ${DISPLAY_NAME} ${VERSION}" ]] || exit 0
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir asset
-          ZIP=$(ls asset/*.zip | head -n 1)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ARCHIVE" --dir asset
+          ZIP="asset/$ARCHIVE"
           README=$(unzip -Z1 "$ZIP" | awk -F/ 'NF == 2 && $2 == "README.md" && !found++')
           if [[ -n "$README" ]]; then
             unzip -p "$ZIP" "$README" > "$MOD_DIR/README.md"
